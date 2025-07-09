@@ -7,83 +7,141 @@ terraform {
   }
 }
 
-# --- Service Principal for migrated workload ---
-resource "azuread_application" "workload_app" {
-  for_each     = var.workload_service_accounts
-  display_name = "${var.environment}-${each.key}-sp"
+# ------------------------------------------------------------------
+# Data sources
+# ------------------------------------------------------------------
 
-  tags = [
-    "environment:${var.environment}",
-    "managed-by:terraform",
-    "migrated-workload:${each.key}",
-  ]
+data "azuread_client_config" "current" {}
+
+data "azuread_application_published_app_ids" "well_known" {}
+
+data "azuread_service_principal" "msgraph" {
+  client_id = data.azuread_application_published_app_ids.well_known.result["MicrosoftGraph"]
 }
 
-resource "azuread_service_principal" "workload_sp" {
-  for_each       = azuread_application.workload_app
-  client_id      = each.value.client_id
-  use_existing   = false
+# ------------------------------------------------------------------
+# Service account application + service principal
+# ------------------------------------------------------------------
 
-  tags = [
-    "environment:${var.environment}",
-    "managed-by:terraform",
-  ]
-}
+resource "azuread_application" "workload" {
+  for_each     = var.service_accounts
+  display_name = each.value.display_name
+  description  = "Managed by entra-workload-migrator for workload: ${each.key}"
 
-# --- Entra ID Directory Role Assignments ---
-data "azuread_directory_role" "assigned_roles" {
-  for_each     = toset(flatten([for sa in var.workload_service_accounts : sa.directory_roles]))
-  display_name = each.key
-}
+  owners = [data.azuread_client_config.current.object_id]
 
-resource "azuread_directory_role_assignment" "workload_role" {
-  for_each = {
-    for pair in flatten([
-      for sa_key, sa in var.workload_service_accounts : [
-        for role in sa.directory_roles : {
-          key      = "${sa_key}-${role}"
-          sa_key   = sa_key
-          role     = role
+  dynamic "required_resource_access" {
+    for_each = length(each.value.msgraph_roles) > 0 ? [1] : []
+    content {
+      resource_app_id = data.azuread_application_published_app_ids.well_known.result["MicrosoftGraph"]
+
+      dynamic "resource_access" {
+        for_each = each.value.msgraph_roles
+        content {
+          id   = data.azuread_service_principal.msgraph.app_role_ids[resource_access.value]
+          type = "Role"
         }
-      ]
-    ]) : pair.key => pair
+      }
+    }
   }
 
-  role_definition_id = data.azuread_directory_role.assigned_roles[each.value.role].template_id
-  principal_object_id = azuread_service_principal.workload_sp[each.value.sa_key].object_id
+  tags = concat(
+    ["migrated-workload", "terraform-managed"],
+    each.value.extra_tags
+  )
 }
 
-# --- Microsoft 365 License Assignment ---
-data "azuread_user" "license_users" {
-  for_each            = var.m365_license_assignments
-  user_principal_name = each.value.upn
+resource "azuread_service_principal" "workload" {
+  for_each  = var.service_accounts
+  client_id = azuread_application.workload[each.key].client_id
+
+  app_role_assignment_required = false
+
+  owners = [data.azuread_client_config.current.object_id]
 }
 
-resource "azuread_user" "migrated_user" {
-  for_each            = { for k, v in var.workload_service_accounts : k => v if v.create_user }
-  user_principal_name = "${each.key}-svc@${var.tenant_domain}"
-  display_name        = "${each.key} Service Account"
-  mail_nickname       = "${each.key}-svc"
-  password            = each.value.initial_password
-  force_password_change = true
-
-  job_title   = "Migrated Workload Service Account"
-  department  = each.value.department
-
-  lifecycle {
-    ignore_changes = [password]
+resource "azuread_service_principal_password" "workload" {
+  for_each             = { for k, v in var.service_accounts : k => v if v.generate_secret }
+  service_principal_id = azuread_service_principal.workload[each.key].object_id
+  rotate_when_changed = {
+    rotation = var.secret_rotation_trigger
   }
 }
 
-resource "azuread_group" "workload_license_group" {
-  count            = var.create_license_group ? 1 : 0
-  display_name     = "${var.environment}-migrated-workloads-m365"
+# ------------------------------------------------------------------
+# Entra ID directory role assignments
+# ------------------------------------------------------------------
+
+locals {
+  # Flatten service_account -> role pairs into a deduplicated map
+  role_assignments = merge([
+    for sa_key, sa_val in var.service_accounts : {
+      for role in sa_val.directory_roles :
+      "${sa_key}__${role}" => {
+        service_account_key = sa_key
+        role_name           = role
+      }
+    }
+  ]...)
+}
+
+data "azuread_directory_role" "assigned" {
+  for_each     = toset(flatten([for v in var.service_accounts : v.directory_roles]))
+  display_name = each.value
+}
+
+resource "azuread_directory_role_assignment" "workload" {
+  for_each            = local.role_assignments
+  role_id             = data.azuread_directory_role.assigned[each.value.role_name].template_id
+  principal_object_id = azuread_service_principal.workload[each.value.service_account_key].object_id
+}
+
+# ------------------------------------------------------------------
+# Microsoft 365 license assignment via group membership
+# ------------------------------------------------------------------
+
+resource "azuread_group" "license" {
+  for_each         = var.license_groups
+  display_name     = each.value.display_name
   security_enabled = true
   mail_enabled     = false
-  description      = "Group for assigning M365 licenses to migrated workload service accounts in ${var.environment}"
+  description      = "License group for SKU ${each.key} – managed by entra-workload-migrator"
 
-  members = concat(
-    [for sp in azuread_service_principal.workload_sp : sp.object_id],
-    [for u in azuread_user.migrated_user : u.object_id]
-  )
+  assignable_to_role = false
+  owners             = [data.azuread_client_config.current.object_id]
+}
+
+resource "azuread_group_member" "license" {
+  for_each = merge([
+    for group_key, group_val in var.license_groups : {
+      for sa_key in group_val.service_account_keys :
+      "${group_key}__${sa_key}" => {
+        group_key           = group_key
+        service_account_key = sa_key
+      }
+    }
+  ]...)
+
+  group_object_id  = azuread_group.license[each.value.group_key].object_id
+  member_object_id = azuread_service_principal.workload[each.value.service_account_key].object_id
+}
+
+# ------------------------------------------------------------------
+# App role assignments (MS Graph)
+# ------------------------------------------------------------------
+
+resource "azuread_app_role_assignment" "msgraph" {
+  for_each = merge([
+    for sa_key, sa_val in var.service_accounts : {
+      for role in sa_val.msgraph_roles :
+      "${sa_key}__${role}" => {
+        service_account_key = sa_key
+        role_name           = role
+      }
+    }
+  ]...)
+
+  app_role_id         = data.azuread_service_principal.msgraph.app_role_ids[each.value.role_name]
+  principal_object_id = azuread_service_principal.workload[each.value.service_account_key].object_id
+  resource_object_id  = data.azuread_service_principal.msgraph.object_id
 }

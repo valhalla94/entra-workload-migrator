@@ -1,49 +1,47 @@
-variable "environment" {
-  type        = string
-  description = "Deployment environment name (e.g. dev, staging, prod)."
-
-  validation {
-    condition     = contains(["dev", "staging", "prod"], var.environment)
-    error_message = "environment must be one of: dev, staging, prod."
-  }
-}
-
-variable "tenant_domain" {
-  type        = string
-  description = "Primary Entra ID tenant domain (e.g. contoso.onmicrosoft.com)."
-}
-
-variable "workload_service_accounts" {
+variable "service_accounts" {
+  description = "Map of workload service accounts to provision in Entra ID."
   type = map(object({
-    directory_roles  = list(string)
-    create_user      = bool
-    initial_password = optional(string, null)
-    department       = optional(string, "IT Operations")
+    display_name     = string
+    generate_secret  = optional(bool, false)
+    directory_roles  = optional(list(string), [])
+    msgraph_roles    = optional(list(string), [])
+    extra_tags       = optional(list(string), [])
   }))
-  description = "Map of workload identifiers to their Entra ID configuration. Each entry defines directory roles to assign and whether a cloud user should be created."
-
   default = {}
 
   validation {
     condition = alltrue([
-      for sa in var.workload_service_accounts :
-      !sa.create_user || sa.initial_password != null
+      for k, v in var.service_accounts :
+      can(regex("^[a-z0-9_-]+$", k))
     ])
-    error_message = "initial_password must be set for any service account where create_user is true."
+    error_message = "Service account keys must contain only lowercase letters, digits, hyphens, and underscores."
   }
 }
 
-variable "m365_license_assignments" {
+variable "license_groups" {
+  description = "Map of Microsoft 365 license SKU keys to Entra ID group definitions and the service accounts that should be members."
   type = map(object({
-    upn      = string
-    sku_ids  = list(string)
+    display_name         = string
+    service_account_keys = list(string)
   }))
-  description = "Map of label to existing Entra user UPN and the M365 SKU IDs to assign. Used for pre-existing accounts that need license updates post-migration."
-  default     = {}
+  default = {}
+
+  validation {
+    condition = alltrue([
+      for k, v in var.license_groups :
+      length(v.service_account_keys) > 0
+    ])
+    error_message = "Each license group must reference at least one service account key."
+  }
 }
 
-variable "create_license_group" {
-  type        = bool
-  description = "When true, creates a security group and adds all migrated service principals and users as members for group-based M365 licensing."
-  default     = true
+variable "secret_rotation_trigger" {
+  description = "An arbitrary string that, when changed, forces rotation of all generated service principal secrets."
+  type        = string
+  default     = "initial"
+
+  validation {
+    condition     = length(var.secret_rotation_trigger) >= 1
+    error_message = "secret_rotation_trigger must be a non-empty string."
+  }
 }
