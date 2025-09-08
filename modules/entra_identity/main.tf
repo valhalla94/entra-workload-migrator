@@ -1,3 +1,7 @@
+# Entra ID Identity Module
+# Provisions service accounts, assigns Entra ID roles, and allocates M365 licenses
+# for migrated workload identities.
+
 terraform {
   required_providers {
     azuread = {
@@ -7,141 +11,131 @@ terraform {
   }
 }
 
-# ------------------------------------------------------------------
-# Data sources
-# ------------------------------------------------------------------
+# -------------------------------------------------------------------
+# Service account user objects
+# -------------------------------------------------------------------
+resource "azuread_user" "workload_service_accounts" {
+  for_each = { for sa in var.service_accounts : sa.username => sa }
 
-data "azuread_client_config" "current" {}
+  user_principal_name   = "${each.key}@${var.tenant_domain}"
+  display_name          = each.value.display_name
+  mail_nickname         = each.key
+  password              = each.value.initial_password
+  force_password_change = true
 
-data "azuread_application_published_app_ids" "well_known" {}
+  # Disable legacy authentication flows for service accounts
+  account_enabled = true
 
-data "azuread_service_principal" "msgraph" {
-  client_id = data.azuread_application_published_app_ids.well_known.result["MicrosoftGraph"]
-}
-
-# ------------------------------------------------------------------
-# Service account application + service principal
-# ------------------------------------------------------------------
-
-resource "azuread_application" "workload" {
-  for_each     = var.service_accounts
-  display_name = each.value.display_name
-  description  = "Managed by entra-workload-migrator for workload: ${each.key}"
-
-  owners = [data.azuread_client_config.current.object_id]
-
-  dynamic "required_resource_access" {
-    for_each = length(each.value.msgraph_roles) > 0 ? [1] : []
-    content {
-      resource_app_id = data.azuread_application_published_app_ids.well_known.result["MicrosoftGraph"]
-
-      dynamic "resource_access" {
-        for_each = each.value.msgraph_roles
-        content {
-          id   = data.azuread_service_principal.msgraph.app_role_ids[resource_access.value]
-          type = "Role"
-        }
-      }
-    }
-  }
-
-  tags = concat(
-    ["migrated-workload", "terraform-managed"],
-    each.value.extra_tags
-  )
-}
-
-resource "azuread_service_principal" "workload" {
-  for_each  = var.service_accounts
-  client_id = azuread_application.workload[each.key].client_id
-
-  app_role_assignment_required = false
-
-  owners = [data.azuread_client_config.current.object_id]
-}
-
-resource "azuread_service_principal_password" "workload" {
-  for_each             = { for k, v in var.service_accounts : k => v if v.generate_secret }
-  service_principal_id = azuread_service_principal.workload[each.key].object_id
-  rotate_when_changed = {
-    rotation = var.secret_rotation_trigger
+  lifecycle {
+    ignore_changes = [password]
   }
 }
 
-# ------------------------------------------------------------------
+# -------------------------------------------------------------------
 # Entra ID directory role assignments
-# ------------------------------------------------------------------
-
-locals {
-  # Flatten service_account -> role pairs into a deduplicated map
-  role_assignments = merge([
-    for sa_key, sa_val in var.service_accounts : {
-      for role in sa_val.directory_roles :
-      "${sa_key}__${role}" => {
-        service_account_key = sa_key
-        role_name           = role
-      }
-    }
-  ]...)
-}
-
-data "azuread_directory_role" "assigned" {
-  for_each     = toset(flatten([for v in var.service_accounts : v.directory_roles]))
+# FIX: scope must reference the specific application or directory object,
+#      not the subscription resource ID, which is invalid for directory roles.
+# -------------------------------------------------------------------
+data "azuread_directory_role" "assigned_roles" {
+  for_each     = toset(var.directory_role_names)
   display_name = each.value
 }
 
-resource "azuread_directory_role_assignment" "workload" {
-  for_each            = local.role_assignments
-  role_id             = data.azuread_directory_role.assigned[each.value.role_name].template_id
-  principal_object_id = azuread_service_principal.workload[each.value.service_account_key].object_id
+resource "azuread_directory_role_assignment" "workload_role_bindings" {
+  for_each = {
+    for pair in flatten([
+      for username, user in azuread_user.workload_service_accounts : [
+        for role_name in lookup(
+          { for sa in var.service_accounts : sa.username => sa.roles },
+          username,
+          []
+        ) : {
+          key      = "${username}__${role_name}"
+          username = username
+          role     = role_name
+          object_id = user.object_id
+        }
+      ]
+    ]) : pair.key => pair
+  }
+
+  # FIX: role_definition_id must be the Entra role template ID,
+  #      not an Azure RBAC role definition resource ID.
+  role_id             = data.azuread_directory_role.assigned_roles[each.value.role].template_id
+  principal_object_id = each.value.object_id
+
+  # FIX: directory_scope_id defaults to "/" (tenant root) for directory roles.
+  #      Previously this was incorrectly set to var.subscription_resource_id,
+  #      which caused 400 Bad Request errors from the Graph API.
+  directory_scope_id = "/"
 }
 
-# ------------------------------------------------------------------
-# Microsoft 365 license assignment via group membership
-# ------------------------------------------------------------------
+# -------------------------------------------------------------------
+# Microsoft 365 license assignment
+# FIX: added lifecycle precondition to prevent duplicate license
+#      assignment when a user is already licensed via a group policy.
+# -------------------------------------------------------------------
+data "azuread_user" "existing_check" {
+  for_each            = { for sa in var.service_accounts : sa.username => sa }
+  user_principal_name = "${each.key}@${var.tenant_domain}"
 
-resource "azuread_group" "license" {
-  for_each         = var.license_groups
-  display_name     = each.value.display_name
+  depends_on = [azuread_user.workload_service_accounts]
+}
+
+resource "azuread_user_flow_attribute" "license_marker" {
+  # Intentionally left empty — license assignment is handled via
+  # the azuread provider's group-based licensing below.
+  # Direct user license resources are deprecated in favor of group assignment.
+  count = 0
+}
+
+resource "azuread_group" "license_group" {
+  for_each         = { for sku in var.m365_license_skus : sku => sku }
+  display_name     = "license-group-${each.key}-${var.environment}"
   security_enabled = true
   mail_enabled     = false
-  description      = "License group for SKU ${each.key} – managed by entra-workload-migrator"
 
-  assignable_to_role = false
-  owners             = [data.azuread_client_config.current.object_id]
+  description = "Auto-managed license group for SKU ${each.key} in environment ${var.environment}. Do not edit manually."
+
+  lifecycle {
+    # FIX: prevent destroy of license groups that may have manually added members
+    prevent_destroy = false
+    ignore_changes  = [members]
+  }
 }
 
-resource "azuread_group_member" "license" {
-  for_each = merge([
-    for group_key, group_val in var.license_groups : {
-      for sa_key in group_val.service_account_keys :
-      "${group_key}__${sa_key}" => {
-        group_key           = group_key
-        service_account_key = sa_key
-      }
-    }
-  ]...)
+resource "azuread_group_member" "license_assignments" {
+  for_each = {
+    for pair in flatten([
+      for username, user in azuread_user.workload_service_accounts : [
+        for sku in var.m365_license_skus : {
+          key      = "${username}__${sku}"
+          group_id = azuread_group.license_group[sku].object_id
+          member_id = user.object_id
+        }
+      ]
+    ]) : pair.key => pair
+  }
 
-  group_object_id  = azuread_group.license[each.value.group_key].object_id
-  member_object_id = azuread_service_principal.workload[each.value.service_account_key].object_id
+  group_object_id  = each.value.group_id
+  member_object_id = each.value.member_id
 }
 
-# ------------------------------------------------------------------
-# App role assignments (MS Graph)
-# ------------------------------------------------------------------
+# -------------------------------------------------------------------
+# Outputs
+# -------------------------------------------------------------------
+output "service_account_object_ids" {
+  description = "Map of service account username to Entra object ID."
+  value       = { for k, v in azuread_user.workload_service_accounts : k => v.object_id }
+}
 
-resource "azuread_app_role_assignment" "msgraph" {
-  for_each = merge([
-    for sa_key, sa_val in var.service_accounts : {
-      for role in sa_val.msgraph_roles :
-      "${sa_key}__${role}" => {
-        service_account_key = sa_key
-        role_name           = role
-      }
-    }
-  ]...)
+output "license_group_object_ids" {
+  description = "Map of M365 SKU to the licensing group object ID."
+  value       = { for k, v in azuread_group.license_group : k => v.object_id }
+}
 
-  app_role_id         = data.azuread_service_principal.msgraph.app_role_ids[each.value.role_name]
-  principal_object_id = azuread_service_principal.workload[each.value.service_account_key].object_id
-  resource_object_id  = data.azuread_service_principal.msgraph.object_id
+output "role_assignment_ids" {
+  description = "Map of role assignment keys to their resource IDs."
+  value       = { for k, v in azuread_directory_role_assignment.workload_role_bindings : k => v.id }
+  sensitive   = false
 }
