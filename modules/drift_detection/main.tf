@@ -2,146 +2,122 @@ terraform {
   required_providers {
     azurerm = {
       source  = "hashicorp/azurerm"
-      version = "~> 3.0"
+      version = ">= 3.0.0"
     }
     azuread = {
       source  = "hashicorp/azuread"
-      version = "~> 2.0"
+      version = ">= 2.0.0"
     }
   }
 }
 
-locals {
-  drift_check_interval_seconds = var.check_interval_minutes * 60
-
-  entra_identity_keys = toset([
-    for sp in var.expected_service_principals : sp.display_name
-  ])
-
-  resource_group_keys = toset([
-    for rg in var.expected_resource_groups : rg.name
-  ])
+# Fetch current state of all service principals in Entra ID
+data "azuread_service_principals" "migrated" {
+  display_names = var.service_principal_names
 }
 
-# Data sources to fetch live Azure state
-data "azurerm_resource_group" "live" {
-  for_each = local.resource_group_keys
-  name     = each.key
+# Fetch current role assignments for each service principal
+data "azurerm_role_assignment" "current" {
+  for_each = toset(var.service_principal_names)
+
+  # Resolved object IDs from fetched service principals
+  principal_id = lookup(
+    { for sp in data.azuread_service_principals.migrated.service_principals : sp.display_name => sp.object_id },
+    each.key,
+    null
+  )
+
+  scope = var.drift_scope
 }
 
-data "azuread_service_principal" "live" {
-  for_each     = local.entra_identity_keys
-  display_name = each.key
+# Null resource used to trigger drift check script via local-exec
+resource "null_resource" "drift_check" {
+  triggers = {
+    # Re-run whenever declared principal list or scope changes
+    principal_hash = sha256(join(",", sort(var.service_principal_names)))
+    scope          = var.drift_scope
+    timestamp      = var.force_recheck ? timestamp() : "static"
+  }
+
+  provisioner "local-exec" {
+    interpreter = var.use_powershell ? ["pwsh", "-Command"] : ["/bin/bash", "-c"]
+    command     = <<-EOT
+      python3 ${path.module}/../../agent/drift_report.py \
+        --scope "${var.drift_scope}" \
+        --principals "${join(",", var.service_principal_names)}" \
+        --expected-roles "${join(",", var.expected_roles)}" \
+        --output-dir "${var.report_output_dir}" \
+        --severity-threshold "${var.alert_severity_threshold}"
+    EOT
+  }
 }
 
-# Log Analytics Workspace for drift detection telemetry
-resource "azurerm_log_analytics_workspace" "drift" {
-  name                = "${var.project_name}-drift-detection"
-  location            = var.location
-  resource_group_name = var.monitoring_resource_group
-  sku                 = "PerGB2018"
-  retention_in_days   = var.log_retention_days
+# Storage account for persisting drift reports
+resource "azurerm_storage_account" "drift_reports" {
+  count = var.enable_report_storage ? 1 : 0
 
-  tags = merge(var.tags, {
-    component = "drift-detection"
-    managed_by = "terraform"
-  })
-}
-
-# Application Insights for drift dashboard
-resource "azurerm_application_insights" "drift" {
-  name                = "${var.project_name}-drift-insights"
-  location            = var.location
-  resource_group_name = var.monitoring_resource_group
-  workspace_id        = azurerm_log_analytics_workspace.drift.id
-  application_type    = "web"
-
-  tags = merge(var.tags, {
-    component = "drift-detection"
-    managed_by = "terraform"
-  })
-}
-
-# Storage account for drift snapshots
-resource "azurerm_storage_account" "drift_snapshots" {
-  name                     = replace(lower("${var.project_name}driftsnapshots"), "-", "")
-  resource_group_name      = var.monitoring_resource_group
+  name                     = var.report_storage_account_name
+  resource_group_name      = var.resource_group_name
   location                 = var.location
   account_tier             = "Standard"
   account_replication_type = "LRS"
+
+  # Fix: enforce minimum TLS and disable public blob access
   min_tls_version          = "TLS1_2"
-
-  blob_properties {
-    versioning_enabled = true
-
-    delete_retention_policy {
-      days = 30
-    }
-  }
+  allow_nested_items_to_be_public = false
 
   tags = merge(var.tags, {
-    component = "drift-detection"
-    managed_by = "terraform"
+    purpose = "drift-detection-reports"
+    managed_by = "entra-workload-migrator"
   })
 }
 
-resource "azurerm_storage_container" "snapshots" {
-  name                  = "drift-snapshots"
-  storage_account_name  = azurerm_storage_account.drift_snapshots.name
+resource "azurerm_storage_container" "reports" {
+  count = var.enable_report_storage ? 1 : 0
+
+  name                  = "drift-reports"
+  storage_account_name  = azurerm_storage_account.drift_reports[0].name
   container_access_type = "private"
 }
 
-resource "azurerm_storage_container" "identity_reports" {
-  name                  = "identity-mismatch-reports"
-  storage_account_name  = azurerm_storage_account.drift_snapshots.name
-  container_access_type = "private"
-}
-
-# Azure Monitor Action Group for drift alerts
+# Logic App or alert rule to notify on identity mismatches
 resource "azurerm_monitor_action_group" "drift_alerts" {
-  name                = "${var.project_name}-drift-alerts"
-  resource_group_name = var.monitoring_resource_group
-  short_name          = "driftalert"
+  count = var.enable_alerts ? 1 : 0
 
-  dynamic "email_receiver" {
-    for_each = var.alert_email_addresses
-    content {
-      name          = "email-${email_receiver.key}"
-      email_address = email_receiver.value
-    }
-  }
+  name                = "drift-identity-alerts"
+  resource_group_name = var.resource_group_name
+  short_name          = "driftAlert"
 
-  dynamic "webhook_receiver" {
-    for_each = var.webhook_urls
-    content {
-      name        = "webhook-${webhook_receiver.key}"
-      service_uri = webhook_receiver.value
-    }
+  email_receiver {
+    name          = "drift-admin"
+    email_address = var.alert_email
+    # Fix: set use_common_alert_schema to true for consistent payload format
+    use_common_alert_schema = true
   }
 
   tags = var.tags
 }
 
-# Scheduled query rule to detect resource group drift
-resource "azurerm_monitor_scheduled_query_rules_alert_v2" "resource_group_drift" {
-  name                = "${var.project_name}-rg-drift-alert"
-  location            = var.location
-  resource_group_name = var.monitoring_resource_group
+resource "azurerm_monitor_scheduled_query_rules_alert_v2" "identity_mismatch" {
+  count = var.enable_alerts ? 1 : 0
 
-  evaluation_frequency = "PT${var.check_interval_minutes}M"
-  window_duration      = "PT${var.check_interval_minutes * 2}M"
-  scopes               = [azurerm_log_analytics_workspace.drift.id]
-  severity             = 2
-  enabled              = true
+  name                = "entra-identity-mismatch-alert"
+  resource_group_name = var.resource_group_name
+  location            = var.location
+
+  evaluation_frequency = "PT${var.drift_check_interval_minutes}M"
+  window_duration      = "PT${var.drift_check_interval_minutes * 2}M"
+  scopes               = [var.log_analytics_workspace_id]
+  severity             = var.alert_severity_level
 
   criteria {
     query                   = <<-QUERY
       DriftDetectionLogs_CL
-      | where TimeGenerated > ago(${var.check_interval_minutes}m)
-      | where DriftType_s == "ResourceGroup"
-      | where Severity_s == "High"
-      | summarize Count = count() by DriftType_s, ResourceName_s
-      | where Count > 0
+      | where TimeGenerated >= ago(${var.drift_check_interval_minutes}m)
+      | where MismatchType_s in ("role_missing", "role_excess", "principal_not_found")
+      | where Severity_s == "${var.alert_severity_threshold}"
+      | summarize MismatchCount = count() by MismatchType_s, PrincipalName_s
+      | where MismatchCount > 0
     QUERY
     time_aggregation_method = "Count"
     threshold               = 0
@@ -154,104 +130,18 @@ resource "azurerm_monitor_scheduled_query_rules_alert_v2" "resource_group_drift"
   }
 
   action {
-    action_groups = [azurerm_monitor_action_group.drift_alerts.id]
+    action_groups = [azurerm_monitor_action_group.drift_alerts[0].id]
   }
 
   tags = var.tags
 }
 
-# Scheduled query rule to detect Entra ID identity mismatches
-resource "azurerm_monitor_scheduled_query_rules_alert_v2" "entra_identity_mismatch" {
-  name                = "${var.project_name}-entra-identity-mismatch-alert"
-  location            = var.location
-  resource_group_name = var.monitoring_resource_group
-
-  evaluation_frequency = "PT${var.check_interval_minutes}M"
-  window_duration      = "PT${var.check_interval_minutes * 2}M"
-  scopes               = [azurerm_log_analytics_workspace.drift.id]
-  severity             = 1
-  enabled              = true
-
-  criteria {
-    query                   = <<-QUERY
-      DriftDetectionLogs_CL
-      | where TimeGenerated > ago(${var.check_interval_minutes}m)
-      | where DriftType_s == "EntraIdentity"
-      | where MismatchType_s in ("RoleMismatch", "LicenseMismatch", "MissingServicePrincipal")
-      | summarize Count = count() by MismatchType_s, IdentityName_s
-      | where Count > 0
-    QUERY
-    time_aggregation_method = "Count"
-    threshold               = 0
-    operator                = "GreaterThan"
-
-    failing_periods {
-      minimum_failing_periods_to_trigger_alert = 1
-      number_of_evaluation_periods             = 1
-    }
-  }
-
-  action {
-    action_groups = [azurerm_monitor_action_group.drift_alerts.id]
-  }
-
-  tags = var.tags
+output "drift_report_container_url" {
+  description = "URL of the blob container storing drift reports"
+  value = var.enable_report_storage ? "https://${azurerm_storage_account.drift_reports[0].name}.blob.core.windows.net/drift-reports" : null
 }
 
-# Azure Function App to run drift comparison logic
-resource "azurerm_service_plan" "drift" {
-  name                = "${var.project_name}-drift-plan"
-  resource_group_name = var.monitoring_resource_group
-  location            = var.location
-  os_type             = "Linux"
-  sku_name            = "Y1"
-
-  tags = var.tags
-}
-
-resource "azurerm_linux_function_app" "drift_detector" {
-  name                       = "${var.project_name}-drift-detector"
-  resource_group_name        = var.monitoring_resource_group
-  location                   = var.location
-  storage_account_name       = azurerm_storage_account.drift_snapshots.name
-  storage_account_access_key = azurerm_storage_account.drift_snapshots.primary_access_key
-  service_plan_id            = azurerm_service_plan.drift.id
-
-  site_config {
-    application_stack {
-      python_version = "3.11"
-    }
-  }
-
-  app_settings = {
-    APPINSIGHTS_INSTRUMENTATIONKEY        = azurerm_application_insights.drift.instrumentation_key
-    APPLICATIONINSIGHTS_CONNECTION_STRING = azurerm_application_insights.drift.connection_string
-    LOG_ANALYTICS_WORKSPACE_ID            = azurerm_log_analytics_workspace.drift.workspace_id
-    SNAPSHOT_CONTAINER_NAME               = azurerm_storage_container.snapshots.name
-    IDENTITY_REPORT_CONTAINER_NAME        = azurerm_storage_container.identity_reports.name
-    CHECK_INTERVAL_MINUTES                = tostring(var.check_interval_minutes)
-    FUNCTIONS_WORKER_RUNTIME              = "python"
-    SCM_DO_BUILD_DURING_DEPLOYMENT        = "true"
-  }
-
-  identity {
-    type = "SystemAssigned"
-  }
-
-  tags = merge(var.tags, {
-    component = "drift-detector"
-  })
-}
-
-# Role assignments for the drift detector function
-resource "azurerm_role_assignment" "drift_reader" {
-  scope                = var.subscription_scope
-  role_definition_name = "Reader"
-  principal_id         = azurerm_linux_function_app.drift_detector.identity[0].principal_id
-}
-
-resource "azurerm_role_assignment" "drift_log_contributor" {
-  scope                = azurerm_log_analytics_workspace.drift.id
-  role_definition_name = "Log Analytics Contributor"
-  principal_id         = azurerm_linux_function_app.drift_detector.identity[0].principal_id
+output "action_group_id" {
+  description = "Resource ID of the drift alert action group"
+  value       = var.enable_alerts ? azurerm_monitor_action_group.drift_alerts[0].id : null
 }
