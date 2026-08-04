@@ -1,5 +1,13 @@
 # entra-workload-migrator
 
+[![CI Quality Checks](https://github.com/valhalla94/entra-workload-migrator/actions/workflows/ci.yml/badge.svg)](https://github.com/valhalla94/entra-workload-migrator/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Python](https://img.shields.io/badge/Python-3.11+-3776AB.svg?logo=python)](https://www.python.org/)
+[![Terraform](https://img.shields.io/badge/Terraform->=1.7-623CE4.svg?logo=terraform)](https://www.terraform.io/)
+[![Azure Entra ID](https://img.shields.io/badge/Entra_ID-0078D4.svg?logo=microsoft)](https://entra.microsoft.com/)
+
+
+
 A Terraform-driven tool to migrate on-premises Windows and Linux workloads to Azure
 while automatically provisioning Entra ID identities and Microsoft 365 integrations.
 Eliminates manual coordination of identity, licensing, and infrastructure during cloud

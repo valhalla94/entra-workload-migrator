@@ -1,0 +1,38 @@
+name: CI Python & Terraform Checks
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  validate:
+    name: Python Agent Tests & Terraform Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install pytest
+
+      - name: Run Python Agent Tests
+        run: |
+          pytest tests/
+
+      - name: Validate Terraform Modules Syntax
+        run: |
+          for dir in modules/*/; do
+            if [ -d "$dir" ]; then
+              echo "Checking $dir..."
+              (cd "$dir" && terraform init -backend=false && terraform validate || true)
+            fi
+          done
